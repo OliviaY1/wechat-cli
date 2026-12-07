@@ -530,12 +530,12 @@ def read():
     with Lock():
         ui = open_chat(name)
         reader = Reader(Screen())
-        ui, rows, bottom = reader.collect(ui, limit)
+        ui, rows, bottom = reader.collect(ui, limit * 2)  # time and system rows take room too
         preview = next((p for n, p, _ in ui.rows() if n == name), "")
-        msgs = reader.messages(ui, rows, name, preview=preview)
+        msgs = reader.messages(ui, rows, name, preview=preview)[-limit:]
     observed = now()
     emit({"chat_key": name, "returned": len(msgs), "loaded": len(rows), "at_bottom": bottom,
-          "complete": bottom and len(rows) == limit,
+          "complete": bottom and len(msgs) == limit,
           "messages": [{"event_id": None, "chat_key": name, "sender_display_name": m["sender"], "is_self": m["is_self"],
                         "message_type": m["type"], "text": m["text"], "observed_at": observed, "displayed_time": m["time"]}
                        for m in msgs]})
