@@ -2,8 +2,8 @@
 import Foundation
 import SQLite3
 
-let dataDir = FileManager.default.homeDirectoryForCurrentUser
-    .appendingPathComponent("Library/Application Support/wechat-cli")
+let dataDir = ProcessInfo.processInfo.environment["WECHAT_CLI_DATA_DIR"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+    ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/wechat-cli")
 
 func ensureDataDir() throws {
     try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true,

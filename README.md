@@ -1,6 +1,8 @@
 # wechat-cli
 
-Local CLI for any chat in the logged-in macOS WeChat client. It uses macOS Accessibility only. JSON goes to stdout and diagnostics go to stderr. It opens no network ports. Sending doesn't use the clipboard. Saving an image copies it from WeChat's viewer, then restores your clipboard unless you copied something newer.
+Local CLI for any chat in a logged-in WeChat client, on macOS (`mac/`, Swift) or Linux (`linux/`, Python). Both give the same commands, JSON and SQLite schema (`schema.sql`), so [wechat-mcp-server](https://github.com/OliviaY1/wechat-mcp-server) works with either. Linux setup is in [Linux](#linux).
+
+On macOS it uses Accessibility only. JSON goes to stdout and diagnostics go to stderr. It opens no network ports. Sending doesn't use the clipboard. Saving an image copies it from WeChat's viewer, then restores your clipboard unless you copied something newer.
 
 Tested on macOS 26.6.2 with WeChat 3.8.10 (build 28633), English UI.
 
@@ -11,12 +13,12 @@ Tested on macOS 26.6.2 with WeChat 3.8.10 (build 28633), English UI.
 3. Build and check:
 
 ```sh
-swiftc -O src/*.swift -o wechat-cli
+swiftc -O mac/src/*.swift -o wechat-cli
 ./wechat-cli selftest
 ./wechat-cli status
 ```
 
-There is no allowlist. `--chat` takes the chat's exact display name, and `chat_key` in the output is that name. A missing name, or one matching more than one row, is rejected. Data is stored in `~/Library/Application Support/wechat-cli/`.
+There is no allowlist. `--chat` takes the chat's exact display name, and `chat_key` in the output is that name. A missing name, or one matching more than one row, is rejected. Data is stored in `~/Library/Application Support/wechat-cli/` on macOS and `~/.local/share/wechat-cli/` on Linux. Set `WECHAT_CLI_DATA_DIR` to use another folder, and give wechat-mcp-server the same value.
 
 ## Commands
 
@@ -164,3 +166,44 @@ Messages were sent only to File Transfer.
 - History alignment has no real message IDs, so a recalled or edited message can leave a duplicate or a missing repeat.
 - Commands take turns at the WeChat window, because it has one open chat and one input box. `backfill` works in short turns. If `send` or `watch` switches chats during a `backfill`, its saved progress stays, but it has to scroll back up, so it runs slower on a busy account.
 - `events.db`, `images/` and any exports hold message content from every chat captured, unencrypted, and FileVault is off on this Mac. File permissions are the only protection.
+
+## Linux
+
+`linux/wechat-cli` runs the Linux WeChat 4.x client on a headless X screen. Tested on Ubuntu 26.04 with WeChat 4.1.13.29, Chinese UI, on 2026-12-07.
+
+WeChat 4.x shows message text to AT-SPI (Linux's accessibility interface) but not who sent it, and its buttons can't be pressed through it. So the CLI also:
+
+- reads a few screen pixels per message row: an avatar at the right edge is your own message, at the left edge someone else's. In a private chat that person is the chat.
+- in a group, OCRs the name above someone else's bubble with tesseract, then picks the closest name in the group's member panel. The chat list preview (`HanZi: text`) names the newest sender exactly. If nothing is close enough, `sender_display_name` is null. Give people remarks without emoji: OCR can't read emoji.
+- clicks and presses Return with xdotool. Message text is written into the input box through AT-SPI.
+
+WeChat only exposes the rows on screen, so reading further back scrolls the list and joins each screen to the rows already read by aligning their text.
+
+Setup, as the user who runs WeChat:
+
+```sh
+sudo apt install -y xvfb x11vnc openbox fonts-noto-cjk fonts-noto-color-emoji at-spi2-core dbus-x11 python3-pyatspi xdotool \
+  tesseract-ocr tesseract-ocr-chi-sim libegl1 libgles2 libopengl0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 \
+  libxcb-keysyms1 libxcb-render-util0 libxcb-xkb1 libxcb-cursor0 libpulse0 libasound2t64
+sudo apt install -y ./WeChatLinux_x86_64.deb   # from linux.weixin.qq.com
+sudo loginctl enable-linger $USER              # keeps the services below running after logout
+```
+
+Then four `systemctl --user` services in `~/.config/systemd/user/`, all `Restart=always` and `WantedBy=default.target`:
+
+- `xvfb`: `Xvfb :99 -screen 0 1280x900x24 -nolisten tcp`
+- `openbox`: `openbox` with `DISPLAY=:99`
+- `x11vnc`: `x11vnc -display :99 -localhost -rfbport 5900 -rfbauth %h/.vnc/passwd -forever -shared`. Localhost only: reach it with `ssh -L 5900:localhost:5900 <server>`, then `vnc://localhost:5900`, to scan the login QR code.
+- `wechat`: `/opt/wechat/wechat` with `DISPLAY=:99`, `QT_ACCESSIBILITY=1`, `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`, and before it `ExecStartPre=busctl --user set-property org.a11y.Bus /org/a11y/bus org.a11y.Status IsEnabled b true`. Without that switch WeChat doesn't appear to AT-SPI at all.
+
+The CLI uses `DISPLAY=:99` unless `DISPLAY` is set. Check it with `linux/wechat-cli selftest` and `linux/wechat-cli status`.
+
+Linux supports `status`, `start`, `chats`, `read`, `send`, `watch`, `events`, `history`, `search` and `backfill --chat`, which is what wechat-mcp-server uses. Differences from macOS:
+
+- Every UI command works in the main window. There are no detached windows, so `backfill --detached` is accepted but runs in the main window, and holds the UI lock until it ends.
+- Only chats in the visible chat list can be opened.
+- Images are recorded as `message_type: "image"` with no saved file. Stickers are skipped, as on macOS.
+- `events --follow` checks SQLite every 0.5 seconds instead of waiting for a signal.
+- `watch` opens a chat when its row in the chat list changes, which marks it read.
+- Not supported yet: `export`, `windows`, `detach`, `backfill --chats`.
+- Not tested yet: group senders with several people talking, WeChat restarting after a reboot, very long messages, and a member list longer than the panel shows.

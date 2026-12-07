@@ -1,0 +1,834 @@
+#!/usr/bin/env python3
+"""wechat-cli for Linux: the same commands and JSON as the macOS version, for WeChat 4.x on X11.
+
+Reads WeChat through AT-SPI. WeChat 4.x exposes message text but not who sent it, so the CLI also reads
+a few screen pixels per row (avatar on the left or right) and, in groups, OCRs the name above the bubble.
+Clicks and the Return key go through xdotool. JSON goes to stdout, diagnostics to stderr.
+"""
+import ctypes, datetime, difflib, fcntl, hashlib, json, os, re, sqlite3, subprocess, sys, time, uuid
+
+os.environ.setdefault("DISPLAY", ":99")  # the Xvfb screen WeChat runs on
+os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path=/run/user/{os.getuid()}/bus")
+DATA = os.environ.get("WECHAT_CLI_DATA_DIR") or os.path.expanduser("~/.local/share/wechat-cli")
+TESTED_VERSIONS = {"4.1.13.29"}
+ME = "Me"  # sender of own messages, as on macOS
+ALL = "*"  # chat_key of a gap that affects every chat
+TIME_LABEL = re.compile(r"^((昨天|Yesterday|星期[一二三四五六日天]|\d{1,2}月\d{1,2}日|\d{4}年\d{1,2}月\d{1,2}日) )?\d{1,2}:\d{2}$")
+
+
+class Failure(Exception):
+    pass
+
+
+def emit(obj):
+    print(json.dumps(obj, ensure_ascii=False, sort_keys=True), flush=True)
+
+
+def log(s):
+    print(s, file=sys.stderr, flush=True)
+
+
+def flag(name, default=None):
+    a = sys.argv
+    return a[a.index("--" + name) + 1] if "--" + name in a and a.index("--" + name) + 1 < len(a) else default
+
+
+def required(name):
+    v = flag(name)
+    if not v:
+        raise Failure(f"missing_--{name}")
+    return v
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def sha(s):
+    return hashlib.sha256(s.encode()).hexdigest()
+
+
+# ---------- storage (same schema as macOS) ----------
+
+class Store:
+    def __init__(self):
+        os.makedirs(DATA, mode=0o700, exist_ok=True)
+        path = os.path.join(DATA, "events.db")
+        self.db = sqlite3.connect(path, timeout=5, isolation_level=None)
+        os.chmod(path, 0o600)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript("""
+        CREATE TABLE IF NOT EXISTS events(
+          cursor INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL, kind TEXT NOT NULL, chat_key TEXT NOT NULL,
+          sender_display_name TEXT, is_self INTEGER, message_type TEXT, text TEXT,
+          observed_at TEXT NOT NULL, displayed_time TEXT, reason TEXT, image_path TEXT);
+        CREATE TABLE IF NOT EXISTS requests(
+          request_id TEXT PRIMARY KEY, chat_key TEXT NOT NULL, status TEXT NOT NULL, reason TEXT,
+          created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS chat_state(chat_key TEXT PRIMARY KEY, row_hash TEXT NOT NULL, snapshot TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS messages(
+          id INTEGER PRIMARY KEY, chat TEXT NOT NULL, pos INTEGER NOT NULL, key TEXT NOT NULL,
+          sender TEXT, is_self INTEGER, type TEXT NOT NULL, text TEXT, image_path TEXT,
+          displayed_time TEXT, sent_minute TEXT, captured_at TEXT NOT NULL, UNIQUE(chat, pos));
+        """)
+
+    def run(self, sql, args=()):
+        return [dict(r) for r in self.db.execute(sql, args).fetchall()]
+
+    def add_message(self, m, chat):
+        self.run("INSERT INTO events(event_id,kind,chat_key,sender_display_name,is_self,message_type,text,observed_at,displayed_time) "
+                 "VALUES(?,'message',?,?,?,?,?,?,?)", (str(uuid.uuid4()), chat, m["sender"], m["is_self"], m["type"], m["text"], now(), m["time"]))
+
+    def add_gap(self, chat, reason):
+        self.run("INSERT INTO events(event_id,kind,chat_key,observed_at,reason) VALUES(?,'gap',?,?,?)", (str(uuid.uuid4()), chat, now(), reason))
+
+    def plan_history(self, chat, window):
+        """Which messages in a window are missing from saved history: (older, newer, aligned)."""
+        existing = [r["key"] for r in self.run("SELECT key FROM messages WHERE chat=? ORDER BY pos", (chat,))]
+        if not existing:
+            return window, [], True
+        o = history_offset(existing, [m["key"] for m in window])
+        if o is None:
+            known = set(existing)  # shortcut: with no alignment, a repeat of a saved message is dropped, upgrade if common.
+            return [], [m for m in window if m["key"] not in known], False
+        return window[:max(0, -o)], window[max(0, len(existing) - o):], True
+
+    def save_history(self, chat, older, newer):
+        r = self.run("SELECT MIN(pos) lo, MAX(pos) hi FROM messages WHERE chat=?", (chat,))[0]
+        lo, hi = r["lo"] or 1, r["hi"] or 0
+        rows = [(lo - len(older) + i, m) for i, m in enumerate(older)] + [(hi + 1 + i, m) for i, m in enumerate(newer)]
+        for pos, m in rows:
+            self.run("INSERT INTO messages(chat,pos,key,sender,is_self,type,text,image_path,displayed_time,sent_minute,captured_at) "
+                     "VALUES(?,?,?,?,?,?,?,NULL,?,?,?)",
+                     (chat, pos, m["key"], m["sender"], m["is_self"], m["type"], m["text"], m["time"], sent_minute(m["time"]), now()))
+
+    def state(self, chat):
+        r = self.run("SELECT row_hash, snapshot FROM chat_state WHERE chat_key=?", (chat,))
+        return (r[0]["row_hash"], r[0]["snapshot"].split(",") if r[0]["snapshot"] else []) if r else None
+
+    def save_state(self, chat, row_hash, keys):
+        self.run("INSERT OR REPLACE INTO chat_state VALUES(?,?,?)", (chat, row_hash, ",".join(keys)))
+
+
+# ---------- pure logic, covered by selftest ----------
+
+def unseen_start(old, new):
+    """Index in `new` where unseen messages start, or None if the snapshots don't overlap."""
+    if not old:
+        return 0
+    for k in range(min(len(old), len(new)), 0, -1):
+        tail = old[-k:]
+        for p in (range(len(new) - k + 1) if k == len(old) else [0]):
+            if new[p:p + k] == tail:
+                return p + k
+    return None
+
+
+def history_offset(existing, window):
+    """window[i] is existing[i + offset]; the largest clean overlap wins, newest on a tie."""
+    best, best_overlap = None, 0
+    for o in range(len(existing) - 1, -len(window), -1):
+        lo, hi = max(0, -o), min(len(window), len(existing) - o)
+        if hi - lo > best_overlap and all(window[i] == existing[i + o] for i in range(lo, hi)):
+            best, best_overlap = o, hi - lo
+    return best
+
+
+def sent_minute(label, today=None):
+    """WeChat's time label as local 'yyyy-MM-dd HH:mm', or None. Approximate: a label covers the messages after it."""
+    if not label or not TIME_LABEL.match(label):
+        return None
+    today = today or datetime.date.today()
+    *day, clock = label.split(" ")
+    h, mi = map(int, clock.split(":"))
+    d = today
+    if day:
+        w = day[0]
+        if w in ("昨天", "Yesterday"):
+            d = today - datetime.timedelta(days=1)
+        elif w.startswith("星期"):
+            back = (today.weekday() - "一二三四五六日".index(w[2].replace("天", "日"))) % 7
+            d = today - datetime.timedelta(days=back or 7)
+        else:
+            nums = list(map(int, re.findall(r"\d+", w)))
+            d = datetime.date(*nums) if len(nums) == 3 else datetime.date(today.year, *nums)
+    return f"{d:%Y-%m-%d} {h:02d}:{mi:02d}"
+
+
+def side(left, right):
+    """Who wrote a row, from how much of each avatar strip is drawn: 'self', 'other' or None (time, system)."""
+    if right > 0.12 and right > 2 * left:
+        return "self"
+    if left > 0.12 and left > 2 * right:
+        return "other"
+    return None
+
+
+def best_name(ocr, names):
+    """The known name an OCR result most likely is, or None if nothing is close enough."""
+    scored = [(difflib.SequenceMatcher(None, ocr.lower(), n.lower()).ratio(), n) for n in names if n]
+    score, name = max(scored, default=(0, None))
+    return name if ocr and score >= 0.5 else None
+
+
+def parse_row(label):
+    """A chat list row is 'name\\npreview\\ntime\\n...'."""
+    parts = label.split("\n")
+    return parts[0], parts[1] if len(parts) > 1 else "", parts[2] if len(parts) > 2 else ""
+
+
+def selftest():
+    assert unseen_start(["a", "b"], ["a", "b", "c"]) == 2
+    assert unseen_start(["a", "b"], ["b", "c"]) == 1
+    assert unseen_start(["x"], ["a", "b"]) is None
+    assert unseen_start(["a", "a"], ["a", "a", "a"]) == 2
+    assert history_offset(["a", "b", "c"], ["b", "c", "d"]) == 1
+    assert history_offset(["c", "d"], ["a", "b", "c"]) == -2
+    assert history_offset(["a"], ["z"]) is None
+    t = datetime.date(2026, 12, 7)  # a Monday
+    assert sent_minute("21:55", t) == "2026-12-07 21:55"
+    assert sent_minute("昨天 08:05", t) == "2026-12-06 08:05"
+    assert sent_minute("星期六 10:00", t) == "2026-12-05 10:00"
+    assert sent_minute("星期一 10:00", t) == "2026-11-30 10:00"
+    assert sent_minute("2025年3月4日 09:30", t) == "2025-03-04 09:30"
+    assert sent_minute("以上是打招呼的消息", t) is None
+    assert side(0.02, 0.0) is None and side(0.3, 0.0) == "other" and side(0.05, 0.4) == "self"
+    assert best_name("Hanzl", ["我是大肥鱼", "HanZi", "YXXX"]) == "HanZi"
+    assert best_name("YRRX", ["HanZi", "YXXX"]) == "YXXX"
+    assert best_name("", ["HanZi"]) is None and best_name("完全不同", ["HanZi"]) is None
+    assert parse_row("测试1\nHanZi: [动画表情] \n21:56\n") == ("测试1", "HanZi: [动画表情] ", "21:56")
+
+
+# ---------- screen pixels ----------
+
+class XImage(ctypes.Structure):
+    _fields_ = [("width", ctypes.c_int), ("height", ctypes.c_int), ("xoffset", ctypes.c_int), ("format", ctypes.c_int),
+                ("data", ctypes.c_void_p), ("byte_order", ctypes.c_int), ("bitmap_unit", ctypes.c_int),
+                ("bitmap_bit_order", ctypes.c_int), ("bitmap_pad", ctypes.c_int), ("depth", ctypes.c_int),
+                ("bytes_per_line", ctypes.c_int), ("bits_per_pixel", ctypes.c_int), ("red_mask", ctypes.c_ulong),
+                ("green_mask", ctypes.c_ulong), ("blue_mask", ctypes.c_ulong), ("obdata", ctypes.c_void_p),
+                ("create_image", ctypes.c_void_p), ("destroy_image", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p))]
+
+
+class Screen:
+    def __init__(self):
+        self.x = ctypes.CDLL("libX11.so.6")
+        self.x.XOpenDisplay.restype = ctypes.c_void_p
+        self.x.XDefaultRootWindow.restype = ctypes.c_ulong
+        self.x.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        self.x.XGetImage.restype = ctypes.POINTER(XImage)
+        self.x.XGetImage.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+                                     ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_int]
+        self.dpy = self.x.XOpenDisplay(os.environ["DISPLAY"].encode())
+        if not self.dpy:
+            raise Failure("no_display")
+        self.root = self.x.XDefaultRootWindow(self.dpy)
+
+    def grab(self, x, y, w, h):
+        """Pixels of a screen rectangle as a function (px, py) -> 0xRRGGBB. Assumes a 24/32-bit screen."""
+        p = self.x.XGetImage(self.dpy, self.root, x, y, w, h, 0xFFFFFFFF, 2)
+        if not p:
+            raise Failure("screen_unreadable")
+        img = p.contents
+        bpl, data = img.bytes_per_line, ctypes.string_at(img.data, img.bytes_per_line * h)
+        img.destroy_image(ctypes.cast(p, ctypes.c_void_p))
+        return lambda px, py: int.from_bytes(data[py * bpl + px * 4:py * bpl + px * 4 + 3], "little")
+
+    def ocr(self, x, y, w, h, scale=3):
+        """One line of text in a screen rectangle, via tesseract."""
+        px = self.grab(x, y, w, h)
+        rows = []
+        for b in range(h):
+            line = bytearray()
+            for a in range(w):
+                c = px(a, b)
+                line += bytes([((c >> 16 & 255) * 3 + (c >> 8 & 255) * 6 + (c & 255)) // 10]) * scale
+            rows += [bytes(line)] * scale
+        pgm = b"P5 %d %d 255\n" % (w * scale, h * scale) + b"".join(rows)
+        out = subprocess.run(["tesseract", "stdin", "stdout", "-l", "chi_sim+eng", "--psm", "7"],
+                             input=pgm, capture_output=True).stdout.decode(errors="ignore")
+        return re.sub(r"\s+", "", out).strip("|")
+
+
+def differs(a, b):
+    return abs((a >> 16) - (b >> 16)) + abs((a >> 8 & 255) - (b >> 8 & 255)) + abs((a & 255) - (b & 255)) > 40
+
+
+# ---------- WeChat UI through AT-SPI ----------
+
+def xdotool(*args):
+    return subprocess.run(["xdotool", *map(str, args)], capture_output=True, text=True).stdout
+
+
+class UI:
+    def __init__(self):
+        import pyatspi
+        self.at = pyatspi
+        apps = [a for a in pyatspi.Registry.getDesktop(0) if a and (a.name or "").lower() == "wechat"]
+        if not apps:
+            raise Failure("wechat_not_running")
+        self.app = apps[0]
+        frames = [self.app[i] for i in range(self.app.childCount)]
+        self.frame = max(frames, key=lambda f: f.queryComponent().getExtents(self.at.DESKTOP_COORDS)[2], default=None)
+        if self.frame is None:
+            raise Failure("no_window")
+        # AT-SPI reports Qt's unscaled coordinates, so map them onto the real X window.
+        fx, fy, fw, fh = self.frame.queryComponent().getExtents(self.at.DESKTOP_COORDS)
+        wins = []
+        for wid in xdotool("search", "--onlyvisible", "--pid", self.app.get_process_id()).split():
+            g = re.search(r"Position: (\d+),(\d+).*Geometry: (\d+)x(\d+)", xdotool("getwindowgeometry", wid), re.S)
+            if g:
+                x, y, w, h = map(int, g.groups())
+                wins.append((w * h, int(wid), x, y, w, h))
+        if not wins or fw <= 0:
+            raise Failure("no_window")
+        _, self.wid, wx, wy, ww, wh = max(wins)
+        self.map = lambda x, y, w, h: (round(wx + (x - fx) * ww / fw), round(wy + (y - fy) * wh / fh),
+                                       round(w * ww / fw), round(h * wh / fh))
+        self.scale = ww / fw
+        self.nodes = self.walk(self.frame)
+        if self.find("label", "Linux WeChat已被锁定"):
+            raise Failure("locked")
+        self.chats = self.find("list", "会话")
+        if not self.chats:
+            raise Failure("logged_out" if self.find("button", "Log In") or self.find("button", "进入微信") or self.find("button", "Enter Weixin")
+                          else "chat_list_unreadable")
+
+    def walk(self, node, depth=0, out=None):
+        out = [] if out is None else out
+        if depth > 40:
+            return out
+        try:
+            if not node.getState().contains(self.at.STATE_SHOWING):
+                return out
+            out.append(node)
+            for i in range(node.childCount):
+                self.walk(node[i], depth + 1, out)
+        except Exception:
+            pass  # a node can vanish while the tree is walked
+        return out
+
+    def find(self, role, name=None):
+        return next((n for n in self.nodes if n.getRoleName() == role and (name is None or n.name == name)), None)
+
+    def rect(self, node):
+        return self.map(*node.queryComponent().getExtents(self.at.DESKTOP_COORDS))
+
+    def click(self, node):
+        x, y, w, h = self.rect(node)
+        xdotool("mousemove", x + w // 2, y + h // 2, "click", "1", "mousemove", 1, 1)
+
+    def rows(self):
+        return [parse_row(self.chats[i].name) for i in range(self.chats.childCount)]
+
+    @property
+    def active_chat(self):
+        # The open chat's input box is named after the chat.
+        box = next((n for n in self.nodes if n.getRoleName() == "text" and n.name != "搜索"), None)
+        return box.name if box else None
+
+    @property
+    def is_group(self):
+        name = self.active_chat
+        return any(n.getRoleName() == "label" and re.fullmatch(re.escape(name) + r"\(\d+\)", n.name or "") for n in self.nodes)
+
+    def input(self):
+        return next((n for n in self.nodes if n.getRoleName() == "text" and n.name == self.active_chat), None)
+
+    def messages_list(self):
+        return self.find("list", "消息")
+
+
+def open_chat(name):
+    ui = UI()
+    if ui.active_chat == name:
+        return ui
+    item = next((ui.chats[i] for i in range(ui.chats.childCount) if parse_row(ui.chats[i].name)[0] == name), None)
+    if item is None:
+        # shortcut: only chats in the visible chat list can be opened, upgrade to the search box if older chats are needed.
+        raise Failure("chat_not_found")
+    for _ in range(3):
+        ui.click(item)
+        for _ in range(10):
+            time.sleep(0.2)
+            ui = UI()
+            if ui.active_chat == name and ui.messages_list():
+                return ui
+        item = next((ui.chats[i] for i in range(ui.chats.childCount) if parse_row(ui.chats[i].name)[0] == name), item)
+    raise Failure("chat_not_opened")
+
+
+class Reader:
+    """Turns the open chat's message list into messages with sender and is_self."""
+
+    def __init__(self, screen):
+        self.screen = screen
+        self.members = {}  # chat -> names from the group's member panel
+
+    def visible(self, ui):
+        """Rows whose top is on screen, oldest first. WeChat only exposes the rows currently drawn."""
+        lst = ui.messages_list()
+        if lst is None:
+            raise Failure("messages_unreadable")
+        lx, ly, lw, lh = ui.rect(lst)
+        px = self.screen.grab(lx, ly, lw, lh)
+        bg = px(lw // 2, 2)
+        strip, top = round(56 * ui.scale), round(40 * ui.scale)
+        out = []
+        for i in range(lst.childCount):
+            item = lst[i]
+            x, y, w, h = ui.rect(item)
+            if y < ly or y + min(h, top) > ly + lh:
+                continue  # its avatar is cut off, so it's read after the next scroll
+            y0, y1 = y - ly, y - ly + min(h, top)
+            area = max(1, (strip - 8) * (y1 - y0) // 2)
+            busy = lambda a0, a1: sum(differs(px(a, b), bg) for a in range(a0, a1) for b in range(y0, y1, 2)) / area
+            out.append({"text": item.name or "", "who": side(busy(8, strip), busy(lw - strip, lw - 8)), "rect": (x, y, w, h)})
+        return out
+
+    def collect(self, ui, want):
+        """The newest `want` rows, scrolling up as needed and back down after. Each screen is joined to the rows
+        already read by aligning their text, the same way saved history is aligned."""
+        rows = self.visible(ui)
+        lst = ui.messages_list()
+        lx, ly, lw, lh = ui.rect(lst)
+        last = lst[lst.childCount - 1] if lst.childCount else None
+        at_bottom = last is None or sum(ui.rect(last)[1::2]) <= ly + lh + 4
+        scrolled, stalled = 0, 0
+        while len(rows) < want and stalled < 2:
+            xdotool("mousemove", lx + lw // 2, ly + lh // 2, "click", "--repeat", 2, "4", "mousemove", 1, 1)
+            scrolled += 2
+            time.sleep(0.3)
+            ui = UI()
+            page = self.visible(ui)
+            o = history_offset([(r["who"], r["text"]) for r in rows], [(r["who"], r["text"]) for r in page])
+            if o is None:
+                raise Failure("scroll_lost_alignment")
+            older = page[:max(0, -o)]
+            stalled = 0 if older else stalled + 1
+            rows = older + rows
+        if scrolled:
+            xdotool("mousemove", lx + lw // 2, ly + lh // 2, "click", "--repeat", scrolled + 10, "5", "mousemove", 1, 1)
+            time.sleep(0.3)
+            ui = UI()
+        return ui, rows[-want:], at_bottom
+
+    def messages(self, ui, rows, chat, ocr_from=0, preview=""):
+        """Rows to messages, oldest first. Group senders are OCR'd only for rows at index >= ocr_from."""
+        group = ui.is_group
+        out, label = [], None
+        for i, r in enumerate(rows):
+            if r is None:
+                continue
+            text, who = r["text"], r["who"]
+            if who is None:
+                if TIME_LABEL.match(text):
+                    label = text
+                continue  # system notices such as "以上是打招呼的消息"
+            if text in ("动画表情", "[动画表情]"):
+                continue  # stickers are skipped, as on macOS
+            kind = "image" if text in ("图片", "[图片]") else "text"  # shortcut: images aren't saved yet, add when needed.
+            m = {"type": kind, "text": None if kind == "image" else text, "time": label,
+                 "is_self": who == "self", "sender": ME if who == "self" else (None if group else chat)}
+            m["key"] = sha(f"{kind}\0{m['is_self']}\0{text}")
+            if group and who == "other" and i >= ocr_from:
+                m["sender"] = self.group_sender(ui, chat, r["rect"])
+            out.append(m)
+        # The chat list preview names the newest group sender exactly: "HanZi: text".
+        if group and out and not out[-1]["is_self"] and ": " in preview:
+            name, said = preview.split(": ", 1)
+            if said.strip() == (out[-1]["text"] or "").strip():
+                out[-1]["sender"] = name
+        return out
+
+    def group_sender(self, ui, chat, rect):
+        x, y, w, h = rect
+        s = ui.scale
+        read = self.screen.ocr(x + round(56 * s), y + round(2 * s), round(240 * s), round(20 * s))
+        name = best_name(read, self.members.get(chat, []))
+        if name is None or difflib.SequenceMatcher(None, read.lower(), name.lower()).ratio() < 0.8:
+            self.members[chat] = group_members(ui)
+            name = best_name(read, self.members[chat])
+        return name
+
+
+def group_members(ui):
+    """Names from the group's member panel, which is opened and closed again."""
+    button = ui.find("button", "聊天信息")
+    if button is None:
+        return []
+    ui.click(button)
+    names = []
+    for _ in range(10):
+        time.sleep(0.2)
+        panel = UI().find("list", "聊天成员")
+        if panel:
+            # shortcut: only members the panel shows at once are read, upgrade for groups with a "查看更多" list.
+            names = [panel[i].name for i in range(panel.childCount) if panel[i].name not in ("添加", "移出")]
+            break
+    again = UI().find("button", "聊天信息")
+    if again:
+        ui.click(again)
+    return names
+
+
+# ---------- locking ----------
+
+class Lock:
+    """Every UI operation takes turns, across processes."""
+
+    def __init__(self, name="ui.lock", wait=20):
+        os.makedirs(DATA, mode=0o700, exist_ok=True)
+        self.fd = os.open(os.path.join(DATA, name), os.O_CREAT | os.O_RDWR, 0o600)
+        deadline = time.time() + wait
+        while True:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                if time.time() > deadline:
+                    raise Failure("ui_busy")
+                time.sleep(0.1)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        os.close(self.fd)
+
+
+# ---------- commands ----------
+
+def status():
+    state, active, running = "ready", None, subprocess.run(["pgrep", "-x", "wechat"], capture_output=True).returncode == 0
+    try:
+        active = UI().active_chat
+    except Failure as f:
+        state = str(f)
+    except Exception:
+        state = "accessibility_unavailable"
+    version = subprocess.run(["dpkg-query", "-W", "-f", "${Version}", "wechat"], capture_output=True, text=True).stdout or None
+    a11y = "true" in subprocess.run(["busctl", "--user", "get-property", "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Status", "IsEnabled"],
+                                    capture_output=True, text=True).stdout
+    if state == "logged_out":
+        log("it's logged out")
+    emit({"state": state, "ready": state == "ready", "wechat_running": running, "wechat_version": version,
+          "version_tested": version in TESTED_VERSIONS if version else None, "accessibility_granted": a11y,
+          "screen_locked": state == "locked", "active_chat": active})
+
+
+def chats():
+    with Lock():
+        for name, _, _ in UI().rows():
+            emit({"name": name})
+
+
+def read():
+    name, limit = required("chat"), int(flag("limit", "20"))
+    if limit <= 0:
+        raise Failure("bad_--limit")
+    with Lock():
+        ui = open_chat(name)
+        reader = Reader(Screen())
+        ui, rows, bottom = reader.collect(ui, limit)
+        preview = next((p for n, p, _ in ui.rows() if n == name), "")
+        msgs = reader.messages(ui, rows, name, preview=preview)
+    observed = now()
+    emit({"chat_key": name, "returned": len(msgs), "loaded": len(rows), "at_bottom": bottom,
+          "complete": bottom and len(rows) == limit,
+          "messages": [{"event_id": None, "chat_key": name, "sender_display_name": m["sender"], "is_self": m["is_self"],
+                        "message_type": m["type"], "text": m["text"], "observed_at": observed, "displayed_time": m["time"]}
+                       for m in msgs]})
+
+
+def send():
+    request_id, name, text = required("request-id"), required("chat"), required("text")
+    store = Store()
+    if not store.db.execute("INSERT OR IGNORE INTO requests VALUES(?,?,'pending',NULL,?,?)", (request_id, name, now(), now())).rowcount:
+        first = store.run("SELECT status, reason FROM requests WHERE request_id=?", (request_id,))[0]
+        emit({"request_id": request_id, "chat_key": name, "status": "duplicate_request",
+              "original_status": first["status"], "reason": first["reason"]})
+        return
+
+    def finish(status, reason):
+        store.run("UPDATE requests SET status=?, reason=?, updated_at=? WHERE request_id=?", (status, reason, now(), request_id))
+        emit({"request_id": request_id, "chat_key": name, "status": status, "reason": reason})
+
+    try:
+        with Lock():
+            finish(*submit(name, text, store, request_id))
+    except Failure as f:
+        finish("failed", str(f))
+
+
+def input_text(box):
+    t = box.queryText()
+    return t.getText(0, t.characterCount)
+
+
+def submit(name, text, store, request_id):
+    """Everything before Return can fail safely. After Return the only honest outcomes are confirmed or unknown."""
+    ui = open_chat(name)
+    box = ui.input()
+    if box is None:
+        return "failed", "input_unreadable"
+    draft = input_text(box)
+    reader = Reader(Screen())
+    baseline = [(r["who"], r["text"]) for r in reader.visible(ui)]  # only the bottom screen matters for the echo
+    try:
+        if not box.queryEditableText().setTextContents(text) or input_text(box) != text:
+            return "failed", "input_not_writable"
+        ui.click(box)  # keyboard focus, so Return reaches this input
+        time.sleep(0.2)
+        ui = UI()
+        box = ui.input()
+        if ui.active_chat != name or box is None or input_text(box) != text:
+            return "failed", "chat_changed"
+        if not box.getState().contains(ui.at.STATE_FOCUSED):
+            return "failed", "input_not_focused"
+        # Recorded first, so a crash after Return can never look like a safe retry.
+        store.run("UPDATE requests SET status='submitting', updated_at=? WHERE request_id=?", (now(), request_id))
+        xdotool("key", "--clearmodifiers", "Return")
+        for _ in range(25):
+            time.sleep(0.2)
+            ui = UI()
+            if ui.active_chat != name:
+                continue
+            rows = [(r["who"], r["text"]) for r in reader.visible(ui)]
+            start = unseen_start(baseline, rows)
+            if start is not None and ("self", text) in rows[start:]:
+                return "local_echo_confirmed", None
+        box = UI().input()
+        if box is not None and input_text(box) == text:
+            box.queryEditableText().setTextContents("")
+            return "failed", "return_not_accepted"
+        return "unknown", "no_local_echo"
+    finally:
+        if draft:  # an unsent draft is set aside for the send, then put back
+            box = UI().input()
+            if box is None or input_text(box) or not box.queryEditableText().setTextContents(draft):
+                log("draft not restored")
+        elif box is not None and input_text(box) == text and not store.run(
+                "SELECT 1 FROM requests WHERE request_id=? AND status='submitting'", (request_id,)):
+            box.queryEditableText().setTextContents("")  # a failed send never leaves its text behind
+
+
+def backfill():
+    # --detached is accepted for the MCP server; Linux has no detached windows yet and works in the main window.
+    name, last = required("chat"), flag("last", "100")
+    want = 10 ** 6 if last == "all" else int(last)
+    if want <= 0:
+        raise Failure("bad_--last")
+    store = Store()
+    try:
+        # shortcut: holds the UI lock for the whole run, so watch and send wait, upgrade to short turns if runs get long.
+        with Lock(wait=600):
+            ui = open_chat(name)
+            reader = Reader(Screen())
+            ui, rows, _ = reader.collect(ui, want)
+            preview = next((p for n, p, _ in ui.rows() if n == name), "")
+            msgs = reader.messages(ui, rows, name, preview=preview)
+        older, newer, aligned = store.plan_history(name, msgs)
+        with store.db:
+            store.db.execute("BEGIN IMMEDIATE")
+            store.save_history(name, older, newer)
+        emit({"chat": name, "status": "ok", "saved": len(older) + len(newer), "images_saved": 0, "images_failed": 0,
+              "aligned": aligned, "reached_top": len(rows) < want})
+    except Failure as f:
+        emit({"chat": name, "status": "failed", "reason": str(f)})
+
+
+def output(row):
+    row = dict(row)
+    if row.get("is_self") is not None:
+        row["is_self"] = row["is_self"] == 1
+    if "image_path" in row:
+        row["image_path"] = os.path.join(DATA, row["image_path"]) if row["image_path"] else None
+    return row
+
+
+def events():
+    after, limit, store = int(flag("after", "0")), int(flag("limit", "1000")), Store()
+    if "--latest" in sys.argv:
+        emit({"cursor": store.run("SELECT COALESCE(MAX(cursor), 0) c FROM events")[0]["c"]})
+        return
+    while True:
+        for e in store.run("SELECT * FROM events WHERE cursor>? ORDER BY cursor LIMIT ?", (after, limit)):
+            emit(output(e))
+            after = e["cursor"]
+        if "--follow" not in sys.argv:
+            return
+        time.sleep(0.5)  # shortcut: polls SQLite instead of a wake-up signal, upgrade to inotify if the CPU cost shows.
+
+
+COLUMNS = "chat, sender, is_self, type, text, image_path, displayed_time, sent_minute"
+
+
+def history():
+    name, limit = required("chat"), int(flag("limit", "100"))
+    for r in Store().run(f"SELECT {COLUMNS} FROM (SELECT * FROM messages WHERE chat=? ORDER BY pos DESC LIMIT ?) ORDER BY pos", (name, limit)):
+        emit(output(r))
+
+
+def search():
+    q, limit, chat = required("query"), int(flag("limit", "50")), flag("chat")
+    if chat:
+        rows = Store().run(f"SELECT {COLUMNS} FROM messages WHERE chat=? AND instr(text, ?)>0 ORDER BY pos DESC LIMIT ?", (chat, q, limit))
+    else:
+        rows = Store().run(f"SELECT {COLUMNS} FROM messages WHERE instr(text, ?)>0 ORDER BY id DESC LIMIT ?", (q, limit))
+    for r in rows:
+        emit(output(r))
+
+
+class Watcher:
+    max_changes = 10  # more than this in one tick is a relabel, such as dates rolling over
+
+    def __init__(self, store, interval):
+        self.store, self.interval = store, interval
+        self.reader = Reader(Screen())
+        self.seen, self.down, self.gapped, self.last_tick = None, None, {}, time.time()
+
+    def gap(self, chat, reason):
+        if self.gapped.get(chat) != reason:  # once per outage
+            self.gapped[chat] = reason
+            self.store.add_gap(chat, reason)
+            log(f"gap: {reason}")
+
+    def start(self):
+        if self.store.run("SELECT 1 FROM chat_state LIMIT 1"):
+            self.store.add_gap(ALL, "watcher_restart")
+        while True:
+            try:
+                with Lock():
+                    self.tick()
+            except Failure as f:
+                if str(f) != "ui_busy":
+                    raise
+                log("ui busy, retrying")
+            time.sleep(self.interval)
+
+    def tick(self):
+        t = time.time()
+        if t - self.last_tick > max(30, self.interval * 5):
+            self.store.add_gap(ALL, "watcher_paused")
+        self.last_tick = t
+        try:
+            ui = UI()
+            rows = ui.rows()
+        except Failure as f:
+            if self.down != str(f):
+                log("it's logged out" if str(f) == "logged_out" else f"ui unavailable: {f}")
+            self.down = str(f)
+            self.gap(ALL, str(f))
+            return
+        if self.down:
+            log("ui available again")
+        self.down = None
+        self.gapped.pop(ALL, None)
+        current = {n: sha(f"{p}\0{tm}") for n, p, tm in rows}
+        previews = {n: p for n, p, _ in rows}
+        if self.seen is None:
+            # First tick: only chats captured before can be compared. Others start from their current row.
+            self.seen = current
+            for name, h in current.items():
+                saved = self.store.state(name)
+                if saved and saved[0] != h:
+                    self.capture_safely(name, h, previews[name], first_seen=False)
+            return
+        changed = {n: h for n, h in current.items() if self.seen.get(n) != h}
+        if len(changed) > self.max_changes:
+            self.seen = current
+            self.store.add_gap(ALL, "mass_row_change")
+            return
+        for name, h in changed.items():
+            self.seen[name] = h
+            self.capture_safely(name, h, previews[name], first_seen=True)
+
+    def capture_safely(self, name, row_hash, preview, first_seen):
+        try:
+            self.capture(name, row_hash, preview, first_seen)
+            self.gapped.pop(name, None)
+        except Failure as f:
+            self.gap(name, str(f))
+
+    def capture(self, name, row_hash, preview, first_seen):
+        saved = self.store.state(name)
+        ui = open_chat(name)
+        # The bottom screen is usually enough: scrolling up is only needed when it doesn't reach saved messages.
+        rows = self.reader.visible(ui)
+        msgs = self.reader.messages(ui, rows, name, ocr_from=len(rows), preview=preview)
+        if saved and unseen_start(saved[1], [m["key"] for m in msgs]) is None:
+            ui, rows, _ = self.reader.collect(ui, 20)
+            msgs = self.reader.messages(ui, rows, name, ocr_from=len(rows), preview=preview)
+        keys = [m["key"] for m in msgs]
+        fresh, reason = [], None
+        if saved:
+            start = unseen_start(saved[1], keys)
+            if start is None:
+                reason = "no_overlap"  # shortcut: a recalled message in the middle also lands here, upgrade if gaps are noisy.
+            else:
+                fresh = msgs[start:]
+        elif first_seen and msgs:
+            reason, fresh = "first_seen", msgs[-1:]  # only the newest is known to be new
+        # Senders are OCR'd only for the new rows, which is where OCR's cost is worth paying.
+        if fresh and ui.is_group:
+            msgs = self.reader.messages(ui, rows, name, ocr_from=len(rows) - self.row_span(rows, len(fresh)), preview=preview)
+            fresh = msgs[len(msgs) - len(fresh):]
+        newer = self.store.plan_history(name, msgs)[1] if self.store.run("SELECT 1 FROM messages WHERE chat=? LIMIT 1", (name,)) else fresh
+        with self.store.db:
+            self.store.db.execute("BEGIN IMMEDIATE")
+            if reason:
+                self.store.add_gap(name, reason)
+            for m in fresh:
+                self.store.add_message(m, name)
+            self.store.save_history(name, [], newer)
+            self.store.save_state(name, row_hash, keys)
+
+    @staticmethod
+    def row_span(rows, count):
+        """How many rows from the end hold the newest `count` messages, counting time and system rows too."""
+        span, seen = 0, 0
+        for r in reversed(rows):
+            span += 1
+            if r and r["who"] and r["text"] not in ("动画表情", "[动画表情]"):
+                seen += 1
+                if seen == count:
+                    break
+        return span
+
+
+def watch():
+    os.makedirs(DATA, mode=0o700, exist_ok=True)
+    fd = os.open(os.path.join(DATA, "watch.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise Failure("watch_already_running")
+    interval = float(flag("interval", "2"))
+    if interval < 0.5:
+        raise Failure("bad_--interval")
+    Watcher(Store(), interval).start()
+
+
+COMMANDS = {"status": status, "start": status, "chats": chats, "read": read, "send": send, "watch": watch,
+            "events": events, "history": history, "search": search, "backfill": backfill}
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else None
+    if cmd == "selftest":
+        selftest()
+        log("selftest passed")
+    elif cmd not in COMMANDS:
+        log("usage: wechat-cli " + "|".join(COMMANDS))
+        sys.exit(64)
+    else:
+        try:
+            COMMANDS[cmd]()
+        except Failure as f:
+            if str(f) == "logged_out":
+                log("it's logged out")
+            emit({"error": str(f)})
+            sys.exit(1)
+        except ValueError:
+            emit({"error": "bad_argument"})
+            sys.exit(1)
