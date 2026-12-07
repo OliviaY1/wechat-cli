@@ -5,7 +5,7 @@ Reads WeChat through AT-SPI. WeChat 4.x exposes message text but not who sent it
 a few screen pixels per row (avatar on the left or right) and, in groups, OCRs the name above the bubble.
 Clicks and the Return key go through xdotool. JSON goes to stdout, diagnostics to stderr.
 """
-import ctypes, datetime, difflib, fcntl, hashlib, json, os, re, sqlite3, subprocess, sys, time, uuid
+import collections, ctypes, datetime, difflib, fcntl, hashlib, json, os, re, sqlite3, subprocess, sys, time, uuid
 
 os.environ.setdefault("DISPLAY", ":99")  # the Xvfb screen WeChat runs on
 os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path=/run/user/{os.getuid()}/bus")
@@ -389,7 +389,7 @@ class Reader:
             raise Failure("messages_unreadable")
         lx, ly, lw, lh = ui.rect(lst)
         px = self.screen.grab(lx, ly, lw, lh)
-        bg = px(lw // 2, 2)
+        bg = collections.Counter(px(a, b) for a in range(0, lw, 7) for b in range(0, lh, 7)).most_common(1)[0][0]  # one point can land on a bubble
         strip, top = round(56 * ui.scale), round(40 * ui.scale)
         out = []
         for i in range(lst.childCount):
