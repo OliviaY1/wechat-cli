@@ -164,6 +164,16 @@ def side(left, right):
     return None
 
 
+def bubble_side(left_gap, right_gap, strip):
+    """Who wrote a row whose avatar is off screen, from how close its bubble comes to each edge."""
+    near = strip + 24
+    if right_gap < near <= left_gap:
+        return "self"
+    if left_gap < near <= right_gap:
+        return "other"
+    return None
+
+
 def best_name(ocr, names):
     """The known name an OCR result most likely is, or None if nothing is close enough."""
     scored = [(difflib.SequenceMatcher(None, ocr.lower(), n.lower()).ratio(), n) for n in names if n]
@@ -193,6 +203,7 @@ def selftest():
     assert sent_minute("2025年3月4日 09:30", t) == "2025-03-04 09:30"
     assert sent_minute("以上是打招呼的消息", t) is None
     assert side(0.02, 0.0) is None and side(0.3, 0.0) == "other" and side(0.05, 0.4) == "self"
+    assert bubble_side(300, 64, 58) == "self" and bubble_side(64, 300, 58) == "other" and bubble_side(200, 200, 58) is None
     assert best_name("Hanzl", ["我是大肥鱼", "HanZi", "YXXX"]) == "HanZi"
     assert best_name("YRRX", ["HanZi", "YXXX"]) == "YXXX"
     assert best_name("", ["HanZi"]) is None and best_name("完全不同", ["HanZi"]) is None
@@ -366,7 +377,7 @@ class Reader:
         self.members = {}  # chat -> names from the group's member panel
 
     def visible(self, ui):
-        """Rows whose top is on screen, oldest first. WeChat only exposes the rows currently drawn."""
+        """Every row on screen, oldest first. WeChat only exposes the rows currently drawn."""
         lst = ui.messages_list()
         if lst is None:
             raise Failure("messages_unreadable")
@@ -378,40 +389,74 @@ class Reader:
         for i in range(lst.childCount):
             item = lst[i]
             x, y, w, h = ui.rect(item)
-            if y < ly or y + min(h, top) > ly + lh:
-                continue  # its avatar is cut off, so it's read after the next scroll
-            y0, y1 = y - ly, y - ly + min(h, top)
-            area = max(1, (strip - 8) * (y1 - y0) // 2)
-            busy = lambda a0, a1: sum(differs(px(a, b), bg) for a in range(a0, a1) for b in range(y0, y1, 2)) / area
-            out.append({"text": item.name or "", "who": side(busy(8, strip), busy(lw - strip, lw - 8)), "rect": (x, y, w, h)})
+            y0, y1 = max(y, ly) - ly, min(y + h, ly + lh) - ly
+            if y1 - y0 < 4:
+                continue
+            if y >= ly and y + min(h, top) <= ly + lh:
+                # The avatar is on screen: its side says who wrote the row.
+                y1 = y0 + min(h, top)
+                area = max(1, (strip - 8) * (y1 - y0) // 2)
+                busy = lambda a0, a1: sum(differs(px(a, b), bg) for a in range(a0, a1) for b in range(y0, y1, 2)) / area
+                who, sure = side(busy(8, strip), busy(lw - strip, lw - 8)), True
+            else:
+                # A row taller than what's on screen: its bubble hugs the writer's side.
+                drawn = lambda a: any(differs(px(a, b), bg) for b in range(y0, y1, 4))
+                left = next((a for a in range(8, lw - 12) if drawn(a)), None)
+                right = next((a for a in range(lw - 13, 7, -1) if drawn(a)), None)
+                who = bubble_side(left, lw - 1 - right, strip) if left is not None else None
+                sure = False
+            out.append({"text": item.name or "", "who": who, "sure": sure, "rect": (x, y, w, h)})
         return out
+
+    @staticmethod
+    def to_bottom(ui):
+        """Scrolls the open chat to its newest message. Returns the fresh UI and whether it got there."""
+        for _ in range(50):
+            lst = ui.messages_list()
+            if lst is None:
+                raise Failure("messages_unreadable")
+            lx, ly, lw, lh = ui.rect(lst)
+            last = lst[lst.childCount - 1] if lst.childCount else None
+            # shortcut: a row ending exactly at the list's edge while scrolled up reads as the bottom, upgrade if seen.
+            if last is None or sum(ui.rect(last)[1::2]) <= ly + lh + 4:
+                return ui, True
+            xdotool("mousemove", lx + lw // 2, ly + lh // 2, "click", "--repeat", 20, "5", "mousemove", 1, 1)
+            time.sleep(0.2)
+            ui = UI()
+        return ui, False
 
     def collect(self, ui, want):
         """The newest `want` rows, scrolling up as needed and back down after. Each screen is joined to the rows
         already read by aligning their text, the same way saved history is aligned."""
+        ui, at_bottom = self.to_bottom(ui)
+        try:
+            return self.scroll_up(ui, want) + (at_bottom,)
+        finally:
+            self.to_bottom(UI())  # watch and send expect the newest messages on screen, even after a failure
+
+    def scroll_up(self, ui, want):
         rows = self.visible(ui)
-        lst = ui.messages_list()
-        lx, ly, lw, lh = ui.rect(lst)
-        last = lst[lst.childCount - 1] if lst.childCount else None
-        at_bottom = last is None or sum(ui.rect(last)[1::2]) <= ly + lh + 4
-        scrolled, stalled = 0, 0
-        while len(rows) < want and stalled < 2:
-            xdotool("mousemove", lx + lw // 2, ly + lh // 2, "click", "--repeat", 2, "4", "mousemove", 1, 1)
-            scrolled += 2
+        lx, ly, lw, lh = ui.rect(ui.messages_list())
+        scrolled, stalled, before, step = 0, 0, None, 2
+        while len(rows) < want and stalled < 2 and scrolled < 2000:
+            xdotool("mousemove", lx + lw // 2, ly + lh // 2, "click", "--repeat", step, "4", "mousemove", 1, 1)
+            scrolled += step
             time.sleep(0.3)
             ui = UI()
             page = self.visible(ui)
-            o = history_offset([(r["who"], r["text"]) for r in rows], [(r["who"], r["text"]) for r in page])
+            screen = [(r["text"], r["rect"]) for r in page]
+            stalled = stalled + 1 if screen == before else 0  # the top is reached when scrolling moves nothing
+            before = screen
+            o = history_offset([r["text"] for r in rows], [r["text"] for r in page])
             if o is None:
                 raise Failure("scroll_lost_alignment")
-            older = page[:max(0, -o)]
-            stalled = 0 if older else stalled + 1
-            rows = older + rows
-        if scrolled:
-            xdotool("mousemove", lx + lw // 2, ly + lh // 2, "click", "--repeat", scrolled + 10, "5", "mousemove", 1, 1)
-            time.sleep(0.3)
-            ui = UI()
-        return ui, rows[-want:], at_bottom
+            for i in range(max(0, -o), min(len(page), len(rows) - o)):
+                if page[i]["sure"] and not rows[i + o]["sure"]:
+                    rows[i + o] = page[i]  # a row first seen cut off is read again with its avatar
+            # Inside a long message nothing new shows, so take bigger steps; the message itself keeps the overlap.
+            step = 2 if o < 0 else min(step + 2, 8)
+            rows = page[:max(0, -o)] + rows
+        return ui, rows[-want:]
 
     def messages(self, ui, rows, chat, ocr_from=0, preview=""):
         """Rows to messages, oldest first. Group senders are OCR'd only for rows at index >= ocr_from."""
@@ -574,7 +619,9 @@ def submit(name, text, store, request_id):
         return "failed", "input_unreadable"
     draft = input_text(box)
     reader = Reader(Screen())
-    baseline = [(r["who"], r["text"]) for r in reader.visible(ui)]  # only the bottom screen matters for the echo
+    ui, _ = reader.to_bottom(ui)
+    box = ui.input()
+    baseline = [r["text"] for r in reader.visible(ui)]  # only the bottom screen matters for the echo
     try:
         if not box.queryEditableText().setTextContents(text) or input_text(box) != text:
             return "failed", "input_not_writable"
@@ -594,9 +641,14 @@ def submit(name, text, store, request_id):
             ui = UI()
             if ui.active_chat != name:
                 continue
-            rows = [(r["who"], r["text"]) for r in reader.visible(ui)]
-            start = unseen_start(baseline, rows)
-            if start is not None and ("self", text) in rows[start:]:
+            rows = reader.visible(ui)
+            start = unseen_start(baseline, [r["text"] for r in rows])
+            if start is not None and any(r["who"] == "self" and r["text"] == text for r in rows[start:]):
+                return "local_echo_confirmed", None
+            # A message taller than the screen leaves no overlap with the screen before it. Then the newest row
+            # being ours, with the input emptied by WeChat, is the echo.
+            box = ui.input()
+            if start is None and rows and rows[-1]["who"] == "self" and rows[-1]["text"] == text and box and not input_text(box):
                 return "local_echo_confirmed", None
         box = UI().input()
         if box is not None and input_text(box) == text:
