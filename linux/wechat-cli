@@ -204,6 +204,10 @@ def selftest():
     assert sent_minute("以上是打招呼的消息", t) is None
     assert side(0.02, 0.0) is None and side(0.3, 0.0) == "other" and side(0.05, 0.4) == "self"
     assert bubble_side(300, 64, 58) == "self" and bubble_side(64, 300, 58) == "other" and bubble_side(200, 200, 58) is None
+    a, b = [(200, 0, 0)] * 36, [(0, 0, 200)] * 36
+    assert avatar_match([(190, 10, 0)] * 36, {"A": a, "B": b}) == "A"
+    assert avatar_match(a, {"A": a, "A2": [(200, 5, 5)] * 36}) is None  # shared avatar: OCR decides
+    assert avatar_match(a, {}) is None
     assert best_name("Hanzl", ["我是大肥鱼", "HanZi", "YXXX"]) == "HanZi"
     assert best_name("YRRX", ["HanZi", "YXXX"]) == "YXXX"
     assert best_name("", ["HanZi"]) is None and best_name("完全不同", ["HanZi"]) is None
@@ -382,11 +386,12 @@ class Reader:
         self.screen = screen
         self.members = {}  # chat -> names from the group's member panel
 
-    def visible(self, ui):
+    def visible(self, ui, faces=None):
         """Every row on screen, oldest first. WeChat only exposes the rows currently drawn."""
         lst = ui.messages_list()
         if lst is None:
             raise Failure("messages_unreadable")
+        faces = ui.is_group if faces is None else faces
         lx, ly, lw, lh = ui.rect(lst)
         px = self.screen.grab(lx, ly, lw, lh)
         bg = collections.Counter(px(a, b) for a in range(0, lw, 7) for b in range(0, lh, 7)).most_common(1)[0][0]  # one point can land on a bubble
@@ -411,7 +416,14 @@ class Reader:
                 right = next((a for a in range(lw - 13, 7, -1) if drawn(a)), None)
                 who = bubble_side(left, lw - 1 - right, strip) if left is not None else None
                 sure = False
-            out.append({"text": item.name or "", "who": who, "sure": sure, "rect": (x, y, w, h)})
+            row = {"text": item.name or "", "who": who, "sure": sure, "rect": (x, y, w, h)}
+            if faces and who == "other" and sure:
+                # Taken now: after scrolling, this rectangle shows another row.
+                s = ui.scale
+                row["face"] = thumb(self.screen, x + round(21 * s), y + round(9 * s), round(34 * s))
+                row["name_px"] = (x + round(56 * s), y + round(2 * s), round(240 * s), round(20 * s))
+                row["name_ocr"] = None if avatar_match(row["face"], self.members.get(ui.active_chat, {})) else self.screen.ocr(*row["name_px"])
+            out.append(row)
         return out
 
     @staticmethod
@@ -483,8 +495,8 @@ class Reader:
             m = {"type": kind, "text": None if kind == "image" else text, "time": label,
                  "is_self": who == "self", "sender": ME if who == "self" else (None if group else chat)}
             m["key"] = sha(f"{kind}\0{m['is_self']}\0{text}")
-            if group and who == "other" and i >= ocr_from:
-                m["sender"] = self.group_sender(ui, chat, r["rect"])
+            if group and who == "other" and i >= ocr_from and "face" in r:
+                m["sender"] = self.group_sender(ui, chat, r)
             out.append(m)
         # The chat list preview names the newest group sender exactly: "HanZi: text".
         if group and out and not out[-1]["is_self"] and ": " in preview:
@@ -493,35 +505,62 @@ class Reader:
                 out[-1]["sender"] = name
         return out
 
-    def group_sender(self, ui, chat, rect):
-        x, y, w, h = rect
-        s = ui.scale
-        read = self.screen.ocr(x + round(56 * s), y + round(2 * s), round(240 * s), round(20 * s))
-        name = best_name(read, self.members.get(chat, []))
-        if name is None or difflib.SequenceMatcher(None, read.lower(), name.lower()).ratio() < 0.8:
-            self.members[chat] = group_members(ui)
-            name = best_name(read, self.members[chat])
+    def group_sender(self, ui, chat, row):
+        """Who wrote a group message: the member whose avatar matches, else the member name OCR read.
+        Small grey names OCR badly (YXXX reads as YRAR), avatars don't."""
+        name = avatar_match(row["face"], self.members.get(chat, {}))
+        if name is None:  # a new member or a changed avatar: read the panel again
+            self.members[chat] = group_members(ui, self.screen)
+            name = avatar_match(row["face"], self.members[chat])
+        if name is None and row.get("name_ocr"):  # members sharing an avatar
+            name = best_name(row["name_ocr"], list(self.members[chat]))
         return name
 
 
-def group_members(ui):
-    """Names from the group's member panel, which is opened and closed again."""
+def thumb(screen, x, y, size, n=6):
+    """An n x n grid of average colours: enough to tell avatars apart, and it survives scaling."""
+    px, c, out = screen.grab(x, y, size, size), size / n, []
+    for i in range(n):
+        for j in range(n):
+            pts = [px(int(j * c + a), int(i * c + b)) for a in range(int(c)) for b in range(int(c))]
+            out.append(tuple(sum(p >> sh & 255 for p in pts) // len(pts) for sh in (16, 8, 0)))
+    return out
+
+
+def avatar_match(face, members):
+    """The member whose avatar is clearly the closest, or None if two are too close to call."""
+    dist = lambda a, b: sum(abs(p - q) for u, v in zip(a, b) for p, q in zip(u, v)) / len(a)
+    ranked = sorted((dist(face, t), n) for n, t in members.items())
+    if not ranked or ranked[0][0] > 150 or (len(ranked) > 1 and ranked[1][0] - ranked[0][0] < 30):
+        return None
+    return ranked[0][1]
+
+
+def group_members(ui, screen):
+    """Each member's avatar thumbnail by name, from the group's member panel, which is opened and closed again."""
     button = ui.find("button", "聊天信息")
     if button is None:
-        return []
+        return {}
     ui.click(button)
-    names = []
+    members = {}
     for _ in range(10):
         time.sleep(0.2)
-        panel = UI().find("list", "聊天成员")
+        panel_ui = UI()
+        panel = panel_ui.find("list", "聊天成员")
         if panel:
+            time.sleep(0.5)  # avatars load after the names
+            s = panel_ui.scale
             # shortcut: only members the panel shows at once are read, upgrade for groups with a "查看更多" list.
-            names = [panel[i].name for i in range(panel.childCount) if panel[i].name not in ("添加", "移出")]
+            for i in range(panel.childCount):
+                if panel[i].name in ("添加", "移出"):
+                    continue
+                x, y, w, h = panel_ui.rect(panel[i])
+                members[panel[i].name] = thumb(screen, x + (w - round(40 * s)) // 2 + 1, y + 1, round(38 * s))
             break
     again = UI().find("button", "聊天信息")
     if again:
         ui.click(again)
-    return names
+    return members
 
 
 # ---------- locking ----------
