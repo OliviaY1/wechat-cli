@@ -201,10 +201,10 @@ The CLI uses `DISPLAY=:99` unless `DISPLAY` is set. Check it with `linux/wechat-
 Linux supports `status`, `start`, `chats`, `read`, `send`, `watch`, `events`, `history`, `search` and `backfill --chat`, which is what wechat-mcp-server uses. Differences from macOS:
 
 - Every UI command works in the main window. There are no detached windows, so `backfill --detached` is accepted but runs in the main window, and holds the UI lock until it ends.
-- Only chats in the visible chat list can be opened.
+- A chat that isn't in the visible chat list is opened through WeChat's search, from its 联系人 or 群聊 results only, never a web result. The name must match exactly.
 - Images are recorded as `message_type: "image"` with no saved file. Stickers are skipped, as on macOS.
 - `events --follow` checks SQLite every 0.5 seconds instead of waiting for a signal.
 - `watch` opens a chat when its row in the chat list changes, which marks it read.
 - After WeChat restarts (a reboot, or a crash), it waits on its login page. `watch` presses 登录 there, at most every 5 minutes, and the login has to be confirmed on the phone. Meanwhile `status` reports `logged_out`, then `waiting_for_phone`.
 - Not supported yet: `export`, `windows`, `detach`, `backfill --chats`.
-- Not tested yet: group senders with several people talking, WeChat restarting after a reboot, very long messages, and a member list longer than the panel shows.
+- Not tested yet: group senders with several people talking, WeChat restarting after a reboot, very long messages, and a member panel long enough to scroll (the code scrolls it, untested).

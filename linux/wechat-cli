@@ -366,8 +366,7 @@ def open_chat(name):
         return ui
     item = next((ui.chats[i] for i in range(ui.chats.childCount) if parse_row(ui.chats[i].name)[0] == name), None)
     if item is None:
-        # shortcut: only chats in the visible chat list can be opened, upgrade to the search box if older chats are needed.
-        raise Failure("chat_not_found")
+        return open_by_search(ui, name)
     for _ in range(3):
         ui.click(item)
         for _ in range(10):
@@ -377,6 +376,57 @@ def open_chat(name):
                 return ui
         item = next((ui.chats[i] for i in range(ui.chats.childCount) if parse_row(ui.chats[i].name)[0] == name), item)
     raise Failure("chat_not_opened")
+
+
+def search_results(ui):
+    """Rows of the search popup under 联系人 and 群聊, by name. Web results further down are never returned."""
+    out = []
+    for i in range(ui.app.childCount):
+        popup = ui.app[i]
+        if popup is ui.frame:
+            continue
+        section = None
+        for n in ui.walk(popup):
+            if n.getRoleName() != "list item":
+                continue
+            if n.name in ("联系人", "群聊", "更多", "网络查找WeChat ID", "搜索网络结果", "聊天记录", "功能", "公众号"):
+                section = n.name
+            elif section in ("联系人", "群聊"):
+                out.append(n)
+    return out
+
+
+def open_by_search(ui, name):
+    """Opens a chat that isn't in the visible chat list by typing its name into WeChat's search."""
+    box = next((n for n in ui.nodes if n.getRoleName() == "text" and n.name == "搜索"), None)
+    if box is None:
+        raise Failure("search_unavailable")
+    ui.click(box)
+    time.sleep(0.2)
+    box.queryEditableText().setTextContents(name)
+    xdotool("key", "End", "space", "BackSpace")  # WeChat searches on key presses, not on text set through AT-SPI
+    try:
+        hit = None
+        for _ in range(15):
+            time.sleep(0.2)
+            ui = UI()
+            hit = next((n for n in search_results(ui) if n.name == name), None)
+            if hit:
+                break
+        if hit is None:
+            raise Failure("chat_not_found")
+        ui.click(hit)
+        for _ in range(10):
+            time.sleep(0.2)
+            ui = UI()
+            if ui.active_chat == name and ui.messages_list():
+                return ui
+        raise Failure("chat_not_opened")
+    finally:
+        left = next((n for n in UI().nodes if n.getRoleName() == "text" and n.name == "搜索"), None)
+        if left is not None and input_text(left):
+            left.queryEditableText().setTextContents("")
+            xdotool("key", "Escape")
 
 
 class Reader:
@@ -549,13 +599,25 @@ def group_members(ui, screen):
         panel = panel_ui.find("list", "聊天成员")
         if panel:
             time.sleep(0.5)  # avatars load after the names
-            s = panel_ui.scale
-            # shortcut: only members the panel shows at once are read, upgrade for groups with a "查看更多" list.
-            for i in range(panel.childCount):
-                if panel[i].name in ("添加", "移出"):
-                    continue
-                x, y, w, h = panel_ui.rect(panel[i])
-                members[panel[i].name] = thumb(screen, x + (w - round(40 * s)) // 2 + 1, y + 1, round(38 * s))
+            px, py, pw, ph = panel_ui.rect(panel)
+            stalled, scrolled = 0, 0
+            while stalled < 2 and scrolled < 300:
+                # A big group's panel scrolls: read the members on screen, scroll, until nothing new shows.
+                before = len(members)
+                s = panel_ui.scale
+                for i in range(panel.childCount):
+                    x, y, w, h = panel_ui.rect(panel[i])
+                    if panel[i].name in ("添加", "移出") or panel[i].name in members or y < py or y + h > py + ph:
+                        continue
+                    members[panel[i].name] = thumb(screen, x + (w - round(40 * s)) // 2 + 1, y + 1, round(38 * s))
+                stalled = stalled + 1 if len(members) == before else 0
+                xdotool("mousemove", px + pw // 2, py + ph // 2, "click", "--repeat", 3, "5", "mousemove", 1, 1)
+                scrolled += 3
+                time.sleep(0.4)
+                panel_ui = UI()
+                panel = panel_ui.find("list", "聊天成员")
+                if panel is None:
+                    break
             break
     again = UI().find("button", "聊天信息")
     if again:
