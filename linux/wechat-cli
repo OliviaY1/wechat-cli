@@ -302,8 +302,14 @@ class UI:
             raise Failure("locked")
         self.chats = self.find("list", "会话")
         if not self.chats:
-            raise Failure("logged_out" if self.find("button", "Log In") or self.find("button", "进入微信") or self.find("button", "Enter Weixin")
-                          else "chat_list_unreadable")
+            if self.find("label", "需在手机上完成登录"):
+                raise Failure("waiting_for_phone")
+            login = next(filter(None, (self.find("button", n) for n in ("登录", "进入微信", "Log In", "Enter Weixin"))), None)
+            if login is None:
+                raise Failure("chat_list_unreadable")
+            f = Failure("logged_out")
+            f.login = lambda: self.click(login)  # used by watch, which logs in again after a restart
+            raise f
 
     def walk(self, node, depth=0, out=None):
         out = [] if out is None else out
@@ -739,6 +745,7 @@ class Watcher:
         self.store, self.interval = store, interval
         self.reader = Reader(Screen())
         self.seen, self.down, self.gapped, self.last_tick = None, None, {}, time.time()
+        self.last_login = 0.0
 
     def gap(self, chat, reason):
         if self.gapped.get(chat) != reason:  # once per outage
@@ -772,6 +779,12 @@ class Watcher:
                 log("it's logged out" if str(f) == "logged_out" else f"ui unavailable: {f}")
             self.down = str(f)
             self.gap(ALL, str(f))
+            # After a restart WeChat waits on its login page. Pressing 登录 sends a prompt to the phone; it's
+            # pressed again only every 5 minutes, so an unanswered prompt doesn't turn into a stream of them.
+            if hasattr(f, "login") and t - self.last_login > 300:
+                self.last_login = t
+                f.login()
+                log("pressed 登录: confirm the login on the phone")
             return
         if self.down:
             log("ui available again")

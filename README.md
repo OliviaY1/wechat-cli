@@ -205,5 +205,6 @@ Linux supports `status`, `start`, `chats`, `read`, `send`, `watch`, `events`, `h
 - Images are recorded as `message_type: "image"` with no saved file. Stickers are skipped, as on macOS.
 - `events --follow` checks SQLite every 0.5 seconds instead of waiting for a signal.
 - `watch` opens a chat when its row in the chat list changes, which marks it read.
+- After WeChat restarts (a reboot, or a crash), it waits on its login page. `watch` presses 登录 there, at most every 5 minutes, and the login has to be confirmed on the phone. Meanwhile `status` reports `logged_out`, then `waiting_for_phone`.
 - Not supported yet: `export`, `windows`, `detach`, `backfill --chats`.
 - Not tested yet: group senders with several people talking, WeChat restarting after a reboot, very long messages, and a member list longer than the panel shows.
