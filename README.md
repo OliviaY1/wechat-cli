@@ -174,7 +174,7 @@ Messages were sent only to File Transfer.
 WeChat 4.x shows message text to AT-SPI (Linux's accessibility interface) but not who sent it, and its buttons can't be pressed through it. So the CLI also:
 
 - reads a few screen pixels per message row: an avatar at the right edge is your own message, at the left edge someone else's. In a private chat that person is the chat.
-- in a group, matches the avatar beside someone else's bubble against the avatars in the group's member panel (re-read when nothing matches, so a changed avatar is picked up). Only when two members look alike does it OCR the name above the bubble with tesseract. The chat list preview (`HanZi: text`) names the newest sender exactly. If nothing decides, `sender_display_name` is null.
+- in a group, matches the avatar beside someone else's bubble against the avatars in the group's member panel (re-read when nothing matches, so a changed avatar is picked up). The avatars are kept in SQLite as 6x6 grids of average colours (`avatars` table), so a restart doesn't read every panel again. Only when two members look alike does it OCR the name above the bubble with tesseract. The chat list preview (`HanZi: text`) names the newest sender exactly. If nothing decides, `sender_display_name` is null.
 - clicks and presses Return with xdotool. Message text is written into the input box through AT-SPI.
 
 WeChat only exposes the rows on screen, so reading further back scrolls the list and joins each screen to the rows already read by aligning their text.

@@ -12,3 +12,5 @@ CREATE TABLE messages(
   displayed_time TEXT, sent_minute TEXT, captured_at TEXT NOT NULL, UNIQUE(chat, pos));
 CREATE TABLE recent_rows(name TEXT PRIMARY KEY, position INTEGER NOT NULL, count INTEGER NOT NULL, checked_at INTEGER NOT NULL, used_at INTEGER NOT NULL);
 CREATE TABLE detached_windows(name TEXT PRIMARY KEY, used_at INTEGER NOT NULL);
+-- Linux only: group members' avatar thumbnails (6x6 average colours, JSON), to tell group senders apart.
+CREATE TABLE avatars(chat TEXT NOT NULL, name TEXT NOT NULL, thumb TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(chat, name));

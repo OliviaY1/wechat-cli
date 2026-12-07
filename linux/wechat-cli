@@ -66,6 +66,8 @@ class Store:
           request_id TEXT PRIMARY KEY, chat_key TEXT NOT NULL, status TEXT NOT NULL, reason TEXT,
           created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS chat_state(chat_key TEXT PRIMARY KEY, row_hash TEXT NOT NULL, snapshot TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS avatars(
+          chat TEXT NOT NULL, name TEXT NOT NULL, thumb TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(chat, name));
         CREATE TABLE IF NOT EXISTS messages(
           id INTEGER PRIMARY KEY, chat TEXT NOT NULL, pos INTEGER NOT NULL, key TEXT NOT NULL,
           sender TEXT, is_self INTEGER, type TEXT NOT NULL, text TEXT, image_path TEXT,
@@ -101,6 +103,16 @@ class Store:
             self.run("INSERT INTO messages(chat,pos,key,sender,is_self,type,text,image_path,displayed_time,sent_minute,captured_at) "
                      "VALUES(?,?,?,?,?,?,?,NULL,?,?,?)",
                      (chat, pos, m["key"], m["sender"], m["is_self"], m["type"], m["text"], m["time"], sent_minute(m["time"]), now()))
+
+    def avatars(self, chat):
+        """Group members' avatar thumbnails by name, as last read from the member panel."""
+        return {r["name"]: json.loads(r["thumb"]) for r in self.run("SELECT name, thumb FROM avatars WHERE chat=?", (chat,))}
+
+    def save_avatars(self, chat, members):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute("DELETE FROM avatars WHERE chat=?", (chat,))
+            self.db.executemany("INSERT INTO avatars VALUES(?,?,?,?)", [(chat, n, json.dumps(t), now()) for n, t in members.items()])
 
     def state(self, chat):
         r = self.run("SELECT row_hash, snapshot FROM chat_state WHERE chat_key=?", (chat,))
@@ -432,9 +444,15 @@ def open_by_search(ui, name):
 class Reader:
     """Turns the open chat's message list into messages with sender and is_self."""
 
-    def __init__(self, screen):
+    def __init__(self, screen, store=None):
         self.screen = screen
-        self.members = {}  # chat -> names from the group's member panel
+        self.store = store or Store()
+        self.members = {}  # chat -> {name: avatar thumbnail}, loaded from SQLite, refreshed from the member panel
+
+    def known(self, chat):
+        if chat not in self.members:
+            self.members[chat] = self.store.avatars(chat)
+        return self.members[chat]
 
     def visible(self, ui, faces=None):
         """Every row on screen, oldest first. WeChat only exposes the rows currently drawn."""
@@ -472,7 +490,7 @@ class Reader:
                 s = ui.scale
                 row["face"] = thumb(self.screen, x + round(21 * s), y + round(9 * s), round(34 * s))
                 row["name_px"] = (x + round(56 * s), y + round(2 * s), round(240 * s), round(20 * s))
-                row["name_ocr"] = None if avatar_match(row["face"], self.members.get(ui.active_chat, {})) else self.screen.ocr(*row["name_px"])
+                row["name_ocr"] = None if avatar_match(row["face"], self.known(ui.active_chat)) else self.screen.ocr(*row["name_px"])
             out.append(row)
         return out
 
@@ -558,9 +576,10 @@ class Reader:
     def group_sender(self, ui, chat, row):
         """Who wrote a group message: the member whose avatar matches, else the member name OCR read.
         Small grey names OCR badly (YXXX reads as YRAR), avatars don't."""
-        name = avatar_match(row["face"], self.members.get(chat, {}))
+        name = avatar_match(row["face"], self.known(chat))
         if name is None:  # a new member or a changed avatar: read the panel again
             self.members[chat] = group_members(ui, self.screen)
+            self.store.save_avatars(chat, self.members[chat])
             name = avatar_match(row["face"], self.members[chat])
         if name is None and row.get("name_ocr"):  # members sharing an avatar
             name = best_name(row["name_ocr"], list(self.members[chat]))
@@ -845,7 +864,7 @@ class Watcher:
 
     def __init__(self, store, interval):
         self.store, self.interval = store, interval
-        self.reader = Reader(Screen())
+        self.reader = Reader(Screen(), store)
         self.seen, self.down, self.gapped, self.last_tick = None, None, {}, time.time()
         self.last_login = 0.0
 
