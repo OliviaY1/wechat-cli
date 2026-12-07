@@ -472,9 +472,10 @@ class Reader:
             if r is None:
                 continue
             text, who = r["text"], r["who"]
+            if TIME_LABEL.match(text):
+                label = text  # a time label, whatever the pixels around it say
+                continue
             if who is None:
-                if TIME_LABEL.match(text):
-                    label = text
                 continue  # system notices such as "以上是打招呼的消息"
             if text in ("动画表情", "[动画表情]"):
                 continue  # stickers are skipped, as on macOS
